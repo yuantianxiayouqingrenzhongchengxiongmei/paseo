@@ -10172,6 +10172,90 @@ describe("Codex native thread title synchronization", () => {
     await session.close();
   });
 
+  test("handles transient failures during A -> B -> A and allows explicit retry of the failed title", async () => {
+    const writes: string[] = [];
+    let attempt = 0;
+    let enterB!: () => void;
+    const bEntered = new Promise<void>((resolve) => {
+      enterB = resolve;
+    });
+    let releaseB!: () => void;
+    const bBlocked = new Promise<void>((resolve) => {
+      releaseB = resolve;
+    });
+
+    const appServer = createFakeCodexAppServer({
+      "thread/name/set": async (params) => {
+        attempt += 1;
+        const name = String((params as { name?: unknown }).name);
+        writes.push(name);
+        if (attempt === 2) {
+          // B fails transiently while A is queued behind it.
+          enterB();
+          await bBlocked;
+          throw new Error("transient failure on B");
+        }
+        if (attempt === 4) {
+          // Final revert to A fails transiently; explicit retry of A must still run.
+          throw new Error("transient failure on final A");
+        }
+        return {};
+      },
+    });
+    const provider = createProviderWithFakeAppServer(appServer);
+    const session = await provider.createSession(createConfig({ cwd: "/workspace/project" }), {
+      title: "Title A",
+    });
+
+    await session.startTurn("hello");
+    appServer.startsTurn({ threadId: "thread-1", turnId: "turn-1" });
+    await appServer.waitForRequest("thread/name/set");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const writeB = session.setTitle?.("Title B");
+    await bEntered;
+    const revertA = session.setTitle?.("Title A");
+    releaseB();
+    await Promise.all([writeB, revertA]);
+    expect(writes).toEqual(["Title A", "Title B", "Title A"]);
+
+    // Now move to B -> A where the final A write fails transiently, then explicitly retry A.
+    await session.setTitle?.("Title A"); // deduplicated (still synced to A)
+    expect(writes).toEqual(["Title A", "Title B", "Title A"]);
+    await session.setTitle?.("Title C"); // attempt 4 fails transiently
+    expect(writes).toEqual(["Title A", "Title B", "Title A", "Title C"]);
+    await session.setTitle?.("Title C"); // explicit retry must not be skipped
+    expect(writes).toEqual(["Title A", "Title B", "Title A", "Title C", "Title C"]);
+
+    appServer.assertNoErrors();
+    await session.close();
+  });
+
+  test("merges case-different CODEX_HOME overrides case-insensitively on win32", () => {
+    const winEnv = buildCodexAppServerEnv(
+      { env: { CODEX_HOME: "C:\\provider-home", EXTRA: "1" } },
+      { codex_home: "C:\\session-home" },
+      {
+        baseEnv: { Codex_Home: "C:\\ambient-home", Path: "C:\\Windows" },
+        platform: "win32",
+      },
+    );
+    const codexHomeEntries = Object.entries(winEnv).filter(
+      ([key]) => key.toLowerCase() === "codex_home",
+    );
+    expect(codexHomeEntries).toEqual([["codex_home", "C:\\session-home"]]);
+    expect(winEnv.EXTRA).toBe("1");
+
+    const posixEnv = buildCodexAppServerEnv(
+      { env: { CODEX_HOME: "/provider-home" } },
+      { codex_home: "/session-home" },
+      { baseEnv: {}, platform: "linux" },
+    );
+    expect(posixEnv.CODEX_HOME).toBe("/provider-home");
+    expect(posixEnv.codex_home).toBe("/session-home");
+  });
+
   test("reuses the original session CODEX_HOME when renaming an unloaded thread", async () => {
     const namesByCodexHome = new Map<string, Map<string, string>>();
     const spawnedCodexHomes: Array<string | undefined> = [];
@@ -10258,6 +10342,61 @@ describe("Codex native thread title synchronization", () => {
     );
     expect(namesByCodexHome.get(defaultCodexHome)?.size ?? 0).toBe(0);
     expect(spawnedCodexHomes).toEqual([isolatedCodexHome, isolatedCodexHome, isolatedCodexHome]);
+
+    if (process.platform === "win32") {
+      // On Windows, a lowercase `codex_home` session override must replace `CODEX_HOME`
+      // without leaving duplicate keys in the child process environment.
+      const capturedSpawnEnvs: Array<Record<string, string | undefined>> = [];
+      const winServers: FakeCodexAppServer[] = [];
+      const winProvider = new CodexAppServerAgentClient(
+        createTestLogger(),
+        { env: { CODEX_HOME: defaultCodexHome } },
+        {
+          appServerProcess: {
+            resolvePrefix: async () => ({ command: "codex", args: [] }),
+            spawn: ({ options }) => {
+              capturedSpawnEnvs.push({ ...options.baseEnv });
+              const server = createFakeCodexAppServer({
+                "thread/start": () => ({ thread: { id: "thread-win-case" } }),
+                "thread/name/set": () => ({}),
+              });
+              winServers.push(server);
+              return server.child;
+            },
+          },
+        },
+      );
+      const winInternals = castInternals<{
+        goalsEnabledPromise: Promise<boolean> | null;
+        autoReviewEnabledPromise: Promise<boolean> | null;
+      }>(winProvider);
+      winInternals.goalsEnabledPromise = Promise.resolve(false);
+      winInternals.autoReviewEnabledPromise = Promise.resolve(false);
+
+      const winSession = await winProvider.createSession(
+        createConfig({ cwd: "/workspace/project" }),
+        { title: "Win case title", env: { codex_home: isolatedCodexHome } },
+      );
+      await winSession.startTurn("hello");
+      winServers[0]!.startsTurn({ threadId: "thread-win-case", turnId: "turn-1" });
+      await winServers[0]!.waitForRequest("thread/name/set");
+      const winHandle = winSession.describePersistence();
+      expect(winHandle?.metadata?.codexHome).toBe(isolatedCodexHome);
+      await winSession.close();
+
+      await winProvider.renameNativeSession(winHandle!, "Win case renamed", {
+        env: { codex_home: isolatedCodexHome },
+      });
+      for (const spawnedEnv of capturedSpawnEnvs) {
+        const matching = Object.entries(spawnedEnv).filter(
+          ([key, value]) => key.toLowerCase() === "codex_home" && value !== undefined,
+        );
+        expect(matching).toEqual([["codex_home", isolatedCodexHome]]);
+      }
+      for (const server of winServers) {
+        server.assertNoErrors();
+      }
+    }
 
     for (const server of servers) {
       server.assertNoErrors();

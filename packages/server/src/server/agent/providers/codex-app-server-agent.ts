@@ -746,8 +746,64 @@ async function checkCodexLaunchAvailable(launch: ResolvedProviderLaunch) {
   });
 }
 
-function resolveCodexHomeDir(env: NodeJS.ProcessEnv): string {
-  return env.CODEX_HOME ?? path.join(os.homedir(), ".codex");
+function readCodexEnvValue(
+  env: NodeJS.ProcessEnv | Record<string, string | undefined> | undefined,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (!env) return undefined;
+  if (platform !== "win32") return env[name];
+  const lower = name.toLowerCase();
+  let matched: string | undefined;
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === lower && value !== undefined) {
+      matched = value;
+    }
+  }
+  return matched;
+}
+
+function mergeCodexEnvCaseAware(
+  overlays: Array<Record<string, string | undefined> | undefined>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  const merged: Record<string, string> = {};
+  if (platform !== "win32") {
+    for (const overlay of overlays) {
+      if (!overlay) continue;
+      for (const [key, value] of Object.entries(overlay)) {
+        if (value === undefined) delete merged[key];
+        else merged[key] = value;
+      }
+    }
+    return merged;
+  }
+  const canonicalKeyByLower = new Map<string, string>();
+  for (const overlay of overlays) {
+    if (!overlay) continue;
+    for (const [key, value] of Object.entries(overlay)) {
+      const lower = key.toLowerCase();
+      const existingKey = canonicalKeyByLower.get(lower);
+      if (existingKey && existingKey !== key) {
+        delete merged[existingKey];
+      }
+      if (value === undefined) {
+        canonicalKeyByLower.delete(lower);
+        delete merged[key];
+      } else {
+        canonicalKeyByLower.set(lower, key);
+        merged[key] = value;
+      }
+    }
+  }
+  return merged;
+}
+
+function resolveCodexHomeDir(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return readCodexEnvValue(env, "CODEX_HOME", platform) ?? path.join(os.homedir(), ".codex");
 }
 
 function decodeEscapedChar(next: string): string {
@@ -3732,19 +3788,53 @@ function toCodexTextInput(text: string): Extract<CodexAppServerUserInput, { type
 export function buildCodexAppServerEnv(
   runtimeSettings?: ProviderRuntimeSettings,
   launchEnv?: Record<string, string>,
+  options?: { baseEnv?: Record<string, string | undefined>; platform?: NodeJS.Platform },
 ) {
+  const platform = options?.platform ?? process.platform;
+  const baseEnv = options?.baseEnv ?? process.env;
+  if (platform !== "win32") {
+    return createProviderEnv({
+      baseEnv,
+      runtimeSettings,
+      overlays: [launchEnv],
+      platform,
+    });
+  }
+  const mergedOverlay = mergeCodexEnvCaseAware([runtimeSettings?.env, launchEnv], platform);
+  const sanitizedOverlay: Record<string, string | undefined> = { ...mergedOverlay };
+  const baseKeysByLower = new Map<string, string[]>();
+  for (const key of Object.keys(baseEnv)) {
+    const lower = key.toLowerCase();
+    const list = baseKeysByLower.get(lower);
+    if (list) list.push(key);
+    else baseKeysByLower.set(lower, [key]);
+  }
+  for (const overlayKey of Object.keys(mergedOverlay)) {
+    for (const baseKey of baseKeysByLower.get(overlayKey.toLowerCase()) ?? []) {
+      if (baseKey !== overlayKey) {
+        sanitizedOverlay[baseKey] = undefined;
+      }
+    }
+  }
   return createProviderEnv({
-    runtimeSettings,
-    overlays: [launchEnv],
+    baseEnv,
+    runtimeSettings: runtimeSettings ? { ...runtimeSettings, env: undefined } : undefined,
+    overlays: [sanitizedOverlay],
+    platform,
   });
 }
 
-function codexStartupStateDirKey(environment: NodeJS.ProcessEnv): string {
+function codexStartupStateDirKey(
+  environment: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const home =
-    process.platform === "win32"
-      ? environment.USERPROFILE || os.homedir()
+    platform === "win32"
+      ? readCodexEnvValue(environment, "USERPROFILE", platform) || os.homedir()
       : environment.HOME || os.homedir();
-  return path.resolve(environment.CODEX_HOME || path.join(home, ".codex"));
+  return path.resolve(
+    readCodexEnvValue(environment, "CODEX_HOME", platform) || path.join(home, ".codex"),
+  );
 }
 
 function buildCodexAppServerInitializeParams(): {
@@ -5716,7 +5806,9 @@ export class CodexAppServerAgentSession implements AgentSession {
     const threadId = this.savedCurrentThreadId();
     if (!threadId) return null;
     const thinkingOptionId = normalizeCodexThinkingOptionId(this.config.thinkingOptionId) ?? null;
-    const explicitCodexHome = nonEmptyString(this.harnessEnvironment.CODEX_HOME);
+    const explicitCodexHome = nonEmptyString(
+      readCodexEnvValue(this.harnessEnvironment, "CODEX_HOME"),
+    );
     return {
       provider: CODEX_PROVIDER,
       sessionId: threadId,
@@ -9065,10 +9157,10 @@ export class CodexAppServerAgentClient implements AgentClient {
     const handleCodexHome = nonEmptyString(handle.metadata?.codexHome);
     const launchEnv =
       options?.env || handleCodexHome
-        ? {
-            ...(handleCodexHome ? { CODEX_HOME: handleCodexHome } : {}),
-            ...options?.env,
-          }
+        ? mergeCodexEnvCaseAware([
+            handleCodexHome ? { CODEX_HOME: handleCodexHome } : undefined,
+            options?.env,
+          ])
         : undefined;
     const client = await this.startAppServer({ launchEnv });
 
